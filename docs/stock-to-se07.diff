@@ -1,0 +1,316 @@
+--- a/rtl/pistorm.v
++++ b/rtl/pistorm.v
+@@ -27,7 +27,7 @@
+     input           M68K_CLK,
+     output  reg [2:0] M68K_FC,
+ 
+-    output reg      M68K_AS_n,
++    output          M68K_AS_n,
+     output reg      M68K_UDS_n,
+     output reg      M68K_LDS_n,
+     output reg      M68K_RW,
+@@ -54,9 +54,7 @@
+ 
+   wire c200m = PI_CLK;
+   reg [2:0] c7m_sync;
+-//  wire c7m = M68K_CLK;
+-  wire c7m = c7m_sync[2];
+-  wire c1c3_clk = !(M68K_C1 ^ M68K_C3);
++
+ 
+   localparam REG_DATA = 2'd0;
+   localparam REG_ADDR_LO = 2'd1;
+@@ -73,6 +71,13 @@
+ 
+     M68K_RW <= 1'b1;
+ 
++    M68K_UDS_n <= 1'b1;
++    M68K_LDS_n <= 1'b1;
++    LTCH_A_OE_n <= 1'b1;
++    LTCH_D_WR_OE_n <= 1'b1;
++    LTCH_D_RD_U <= 1'b0;
++    LTCH_D_RD_L <= 1'b0;
++
+     M68K_E <= 1'b0;
+     M68K_VMA_n <= 1'b1;
+ 
+@@ -90,16 +95,22 @@
+   wire rd_rising = !rd_sync[1] && rd_sync[0];
+   wire wr_rising = !wr_sync[1] && wr_sync[0];
+ 
++  reg [15:0] status = 16'd0;
+   reg [15:0] data_out;
+-  assign PI_D = PI_A == REG_STATUS && PI_RD ? data_out : 16'bz;
++  reg [1:0] berr_sync = 2'b11;
++  reg failed = 1'b0, error_pending = 1'b0;
++  reg write_error = 1'b0;
++  reg external_reset_seen = 1'b0;
++  wire fault_read = failed && PI_A == REG_DATA;
++  assign PI_D = PI_RD && (PI_A == REG_STATUS || fault_read)
++              ? (fault_read ? 16'hffff : data_out) : 16'bz;
+ 
+   always @(posedge c200m) begin
+     if (rd_rising && PI_A == REG_STATUS) begin
+-      data_out <= {ipl, 13'd0};
++      data_out <= {ipl, 8'hbd, status[4], external_reset_seen, write_error, failed, error_pending};
+     end
+   end
+ 
+-  reg [15:0] status;
+   wire reset_out = !status[1];
+ 
+   assign M68K_RESET_n = reset_out ? 1'b0 : 1'bz;
+@@ -120,19 +131,20 @@
+     LTCH_A_16 <= PI_A == REG_ADDR_HI && PI_WR;
+     LTCH_A_24 <= PI_A == REG_ADDR_HI && PI_WR;
+ 
+-    LTCH_D_RD_OE_n <= !(PI_A == REG_DATA && PI_RD);
++    LTCH_D_RD_OE_n <= !(PI_A == REG_DATA && PI_RD && !failed);
+   end
+ 
+   reg a0;
+ 
+   always @(posedge c200m) begin
+-    c7m_sync <= {c7m_sync[1:0], (CLK_SEL?M68K_CLK:c1c3_clk)};
++    // The SE socket supplies C8M directly; do not select the C1/C3 path.
++    c7m_sync <= {c7m_sync[1:0], M68K_CLK};
+   end
+ 
+   wire c7m_rising = !c7m_sync[2] && c7m_sync[1];
+   wire c7m_falling = c7m_sync[2] && !c7m_sync[1];
+ 
+-  reg [2:0] ipl;
++  reg [2:0] ipl = 3'd0;
+   reg [2:0] ipl_1;
+   reg [2:0] ipl_2;
+ 
+@@ -148,20 +160,31 @@
+     PI_IPL_ZERO <= ipl == 3'd0;
+   end
+ 
++  reg [1:0] reset_sync = 2'b00;
++  reg was_released = 1'b0;
++  wire resetting = !reset_sync[1];
+   always @(posedge c200m) begin
+-    PI_RESET <= reset_out ? 1'b1 : M68K_RESET_n;
++    reset_sync <= {reset_sync[0], M68K_RESET_n};
++    PI_RESET <= reset_out || !resetting;
++    // Distinguish a new motherboard pulse from our own reset and its
++    // release delay. Preserve it across polls and unrelated transfers.
++    was_released <= !reset_out && !resetting;
++    if (was_released && resetting && !reset_out)
++      external_reset_seen <= 1'b1;
++    else if (wr_rising && PI_A == REG_STATUS && PI_D[0])
++      external_reset_seen <= 1'b0;
+   end
+ 
+   reg [3:0] e_counter = 4'd0;
+ 
+-  always @(negedge c7m) begin
++  always @(posedge c200m) if (c7m_falling) begin
+     if (e_counter == 4'd9)
+       e_counter <= 4'd0;
+     else
+       e_counter <= e_counter + 4'd1;
+   end
+ 
+-  always @(negedge c7m) begin
++  always @(posedge c200m) if (c7m_falling) begin
+     if (e_counter == 4'd9)
+       M68K_E <= 1'b0;
+     else if (e_counter == 4'd5)
+@@ -169,18 +192,48 @@
+   end
+ 
+   reg [2:0] state = 3'd0;
+-  reg [2:0] PI_TXN_IN_PROGRESS_delay;
++  reg armed = 1'b0;
++  // Bench-only: decide once when accepting the high address. Never
++  // extend the socket transaction or move the write/E strobes.
++  reg late_rom = 1'b0;
++  reg [2:0] close_pipe = 3'b000;
++
++  // Launch directly from the second sync stage. Arm while C8M is low;
++  // overlap the high phase with a hold bit through all wait states.
++  // Release the hold only after armed has already dropped.
++  reg as_hold = 1'b0;
++  always @(posedge c200m)
++    as_hold <= armed && (as_hold || c7m_sync[1]);
++  assign M68K_AS_n = !(as_hold || (armed && c7m_sync[1]));
++
++  // BERR is held through /AS. Keep the diagnostic across both halves of
++  // a longword, but only substitute all ones for the failed transaction.
++  always @(posedge c200m) begin
++    berr_sync <= {berr_sync[0], M68K_BERR_n};
++    if ((armed && !berr_sync[1]) || (resetting && PI_TXN_IN_PROGRESS)) begin
++      error_pending <= 1'b1;
++      if (!M68K_RW) write_error <= 1'b1;
++      failed <= 1'b1;
++    end else begin
++      if (wr_rising && PI_A == REG_STATUS && PI_D[0]) begin
++        error_pending <= 1'b0;
++        write_error <= 1'b0;
++      end
++      if (wr_rising && PI_A == REG_ADDR_LO && !resetting) failed <= 1'b0;
++    end
++  end
+ 
+   always @(posedge c200m) begin
+ 
+     if (wr_rising) begin
+       case (PI_A)
+-        REG_ADDR_LO: begin
++        REG_ADDR_LO: if (!resetting) begin
+           a0 <= PI_D[0];
+           PI_TXN_IN_PROGRESS <= 1'b1;
+         end
+-        REG_ADDR_HI: begin
++        REG_ADDR_HI: if (!resetting && PI_TXN_IN_PROGRESS) begin
+           op_req <= 1'b1;
++          late_rom <= status[4] && PI_D[9:0] == 10'h240;
+           op_rw <= PI_D[9];
+           op_uds_n <= PI_D[8] ? a0 : 1'b0;
+           op_lds_n <= PI_D[8] ? !a0 : 1'b0;
+@@ -191,43 +244,59 @@
+       endcase
+     end
+ 
++    close_pipe <= {close_pipe[1:0], state == 3'd5 && c7m_rising && late_rom};
++    if (close_pipe[2]) begin
++      LTCH_D_RD_U <= 1'b0;
++      LTCH_D_RD_L <= 1'b0;
++    end
+     case (state)
+       3'd0: begin // S0
+-        M68K_RW <= 1'b1; // S7 -> S0
+-//        if (c7m_falling) begin
+-//          if (op_req) begin
+-            state <= 2'd1;
+-//          end
+-//        end
++        state <= 3'd1;
+       end
+ 
+       3'd1: begin // S1
+-        if (op_req) begin
+-          if(c7m_rising) begin
+-            state <= 3'd2;
++        // Enable the address a half socket clock before the strobes.
++        if (resetting && !armed) begin
++          // A reset can split the two host address writes. Discard the
++          // incomplete request instead of replaying it after release.
++          armed <= 1'b0;
++          op_req <= 1'b0;
++          LTCH_A_OE_n <= 1'b1;
++          M68K_RW <= 1'b1;
++          PI_TXN_IN_PROGRESS <= 1'b0;
++        end else if (op_req && c7m_falling) begin
++          // Consume before the strobes so a short reset cannot replay a write.
++          op_req <= 1'b0;
++          LTCH_A_OE_n <= 1'b0;
++          armed <= 1'b1;
++          M68K_RW <= op_rw;
++        end
++        if (armed && c7m_rising) begin
++          if (!resetting && !failed) begin
++            LTCH_D_WR_OE_n <= op_rw;
++            M68K_UDS_n <= op_rw ? op_uds_n : 1'b1;
++            M68K_LDS_n <= op_rw ? op_lds_n : 1'b1;
+           end
++          state <= 3'd2;
+         end
+       end
+       3'd2: begin // S2
+-        M68K_RW <= op_rw; // S1 -> S2
+-        LTCH_D_WR_OE_n <= op_rw;
+-        LTCH_A_OE_n <= 1'b0;
+-        M68K_AS_n <= 1'b0;
+-        M68K_UDS_n <= op_rw ? op_uds_n : 1'b1;
+-        M68K_LDS_n <= op_rw ? op_lds_n : 1'b1;
+         if (c7m_falling) begin
+-          M68K_UDS_n <= op_uds_n;
+-          M68K_LDS_n <= op_lds_n;
++          if (!resetting && !failed) begin
++            M68K_UDS_n <= op_uds_n;
++            M68K_LDS_n <= op_lds_n;
++          end
+           state <= 3'd3;
+         end
+       end
+ 
+       3'd3: begin // S3
+-        op_req <= 1'b0;
+         if(c7m_rising) begin
+-          if (!M68K_DTACK_n || (!M68K_VMA_n && e_counter == 4'd8)) begin
++          if (failed || !berr_sync[1]) begin
++            state <= 3'd6;
++          end else if (!M68K_DTACK_n || (!M68K_VMA_n && e_counter == 4'd8)) begin
+             state <= 3'd4;
+-            PI_TXN_IN_PROGRESS_delay[2:0] <= 3'b111;
++
+           end
+           else begin
+             if (!M68K_VPA_n && e_counter == 4'd2) begin
+@@ -237,41 +306,48 @@
+         end
+       end
+       3'd4: begin // S4
+-        PI_TXN_IN_PROGRESS_delay <= {PI_TXN_IN_PROGRESS_delay[1:0],1'b0};
+-        PI_TXN_IN_PROGRESS <= PI_TXN_IN_PROGRESS_delay[2];
+-        LTCH_D_RD_U <= 1'b1;
+-        LTCH_D_RD_L <= 1'b1;
++
++        LTCH_D_RD_U <= op_rw;
++        LTCH_D_RD_L <= op_rw;
+         if (c7m_falling) begin
+           state <= 3'd5;
+-          PI_TXN_IN_PROGRESS <= 1'b0;
+         end
+       end
+ 
+       3'd5: begin // S5
+-        LTCH_D_RD_U <= 1'b0;
+-        LTCH_D_RD_L <= 1'b0;
++        // BBU may acknowledge before CAS. Keep the latch open through S5,
++        // then capture while E and the memory strobes are still active.
+         if (c7m_rising) begin
++          if (!late_rom) begin
++            LTCH_D_RD_U <= 1'b0;
++            LTCH_D_RD_L <= 1'b0;
++          end
+           state <= 3'd6;
+         end
+       end
+        
+       3'd6: begin // S6
+         if (c7m_falling) begin
+-          M68K_VMA_n <= 1'b1;
++          armed <= 1'b0;
+           state <= 3'd7;
+         end
+       end
+        
+       3'd7: begin // S7
+-        LTCH_D_WR_OE_n <= 1'b1;
+-        LTCH_A_OE_n <= 1'b1;
+-        M68K_AS_n <= 1'b1;
+         M68K_UDS_n <= 1'b1;
+         M68K_LDS_n <= 1'b1;
+-//        if(c7m_rising) begin
+-//          M68K_RW <= 1'b1; // S7 -> S0
++        // Hold the previous address and write data through S7. GPIO can
++        // overwrite either transparent latch as soon as BUSY drops.
++        if (c7m_rising) begin
++          // The VIA samples a write at E falling. Keep select valid with
++          // the address and write data until the following socket edge.
++          M68K_VMA_n <= 1'b1;
++          LTCH_D_WR_OE_n <= 1'b1;
++          LTCH_A_OE_n <= 1'b1;
++          M68K_RW <= 1'b1;
++          PI_TXN_IN_PROGRESS <= 1'b0;
+           state <= 3'd0;
+-//        end
++        end
+       end
+     endcase
+   end
