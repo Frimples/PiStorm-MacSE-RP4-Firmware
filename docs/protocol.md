@@ -1,17 +1,17 @@
-# Integrating the SE-07 socket interface
+# Integrating the SE-10 socket interface
 
-[Return to overview](../README.md) | [Read the Verilog](../rtl/pistorm.v) | [Inspect the upstream diff](stock-to-se07.diff)
+[Return to overview](../README.md) | [Read the Verilog](../rtl/pistorm.v) | [Changes since SE-07](se07-to-se10.diff)
 
 ## Clocks and wiring
 
 The Pi supplies PI_CLK at 129.6 MHz on GPIO4. With a verified 648 MHz source the integer divider is five. Check the actual parent frequency before selecting a divider. The SVF cannot configure the Pi. The legacy RTL name `c200m` denotes PI_CLK regardless of rate.
 
-The SE supplies C8M on M68K_CLK. Three registers sample the socket clock into PI_CLK. The state machine detects transitions between the last two stages. The E counter advances on detected falling edges, with six socket periods low and four high. Stock also divides by ten, but uses a separate clocked process on the selected bus clock. C1, C3 and CLK_SEL have no timing role in SE-07.
+The SE supplies C8M on M68K_CLK. Three registers sample the socket clock into PI_CLK. The state machine detects transitions between the last two stages. The E counter advances on detected falling edges, with six socket periods low and four high. Stock also divides by ten, but uses a separate clocked process on the selected bus clock. C1, C3 and CLK_SEL have no timing role in SE-10.
 
 | Pi GPIO | Signal | Direction at Pi |
 |---|---|---|
 | 0 | PI_TXN_IN_PROGRESS (BUSY) | Input |
-| 1 | PI_IPL_ZERO | Input |
+| 1 | PI_IPL_ZERO or stream completion | Input |
 | 2-3 | PI_A[1:0], bit 0 on GPIO2 | Output |
 | 4 | PI_CLK | Output |
 | 5 | PI_RESET | Input |
@@ -30,6 +30,21 @@ Use a single bus owner. The function codes stay at zero, /BG stays inactive and 
 
 PI_RD and PI_WR are sampled through two stages. Keep select and data stable through the sampled edge and provide low time between pulses. Allow the registered status response to settle. Never drive both strobes or change address latches during a live transaction. The LO/HI check is a sequencing guard, not a hardware queue. Latch controls respond directly to the Pi strobes even when launch is inhibited.
 
+## Optional host operations
+
+The host owns all latches and GPIO direction changes. First confirm ordinary mode A with no fault. At idle, write STATUS `0x5502` for the SE-09 page probe or `0x6702` for SE-10 streaming. Inspect status bits 12..5 for `0xBE` or `0xBF` respectively. Each probe replaces the control word, releases reset and selects A. Return to ordinary mode with STATUS `0x0002`. Check fault flags separately. Use ordinary transactions if a capability is absent.
+
+**Screen writes.** A full aligned write with HI `0xA43F` or `0xA47F` can prime a page. While the page is valid an even LO with `0x2700 <= (LO & 0x7FFF) < 0x7C80` can be followed by DATA to launch another word. Wait for completion before the next LO. STATUS terminates the page sequence. The host is responsible for the correct RAM mapping and bounds.
+
+**NCR5380 transfers.** Configure the controller and verify phase, direction and readiness before starting. Each tagged launch performs the first byte. The address stays fixed for the burst.
+
+| Direction | Address | LO | HI | Continuation |
+|---|---|---|---|---|
+| Read | `0x5FF260` | `0xF260` | `0xB35F` | After each completion, read register 1 to take the current byte and launch the next on release of RD. Read register 0 for the final byte to avoid overreading. |
+| Write | `0x5FF201` | `0xF201` | `0xB15F` | Stage the first byte on both lanes via DATA before LO and HI. Each subsequent DATA write launches one byte. |
+
+GPIO1 is a completion toggle throughout the tagged burst, including the interval after the final byte. Wait for BUSY low and the expected toggle, first 1 then 0 and so on. Observe a bounded deadline and reset state. A failed transfer must never be assumed complete. After a successful burst write STATUS `0x0002` before unrelated writes, verify ordinary signature and flags, then resume IPL sampling. On timeout or reset stop transfers and diagnose before recovery. Never blindly replay a write. The CPLD does not implement command scheduling, media sync or verification.
+
 ## STATUS is asymmetric
 
 Read with `(value & 0x1ff0) == 0x17a0` for A or `0x17b0` for B. A clean result also requires `(value & 0x000f) == 0`. GPIO5 alone cannot establish readiness. The RTL drives PI_RESET high both during host-requested reset and when the synchronized external reset line is released.
@@ -37,7 +52,7 @@ Read with `(value & 0x1ff0) == 0x17a0` for A or `0x17b0` for B. A clean result a
 | Read bits | Meaning | Lifetime |
 |---|---|---|
 | 15..13 | Inverted socket IPL | Updated after two matching samples |
-| 12..5 | Signature `0xBD` | Constant |
+| 12..5 | Ordinary signature `0xBD` | Probe and stream exceptions below |
 | 4 | ROM capture mode | Echo of last STATUS write |
 | 3 | External reset observed after release | Sticky |
 | 2 | Fault while R/W indicated write | Sticky |

@@ -96,6 +96,11 @@ module pistorm(
   wire wr_rising = !wr_sync[1] && wr_sync[0];
 
   reg [15:0] status = 16'd0;
+  // SE09: magic status write 5502 probes capability without clearing faults.
+  // Upper address stays in U2. Only A43F/A47F tagged word writes can
+  // prime a LO->DATA continuation. Normal DATA->LO->HI is unchanged.
+  reg probe_pd=0;
+  reg probe09 = 0, page09 = 0, pending09 = 0;
   reg [15:0] data_out;
   reg [1:0] berr_sync = 2'b11;
   reg failed = 1'b0, error_pending = 1'b0;
@@ -107,7 +112,7 @@ module pistorm(
 
   always @(posedge c200m) begin
     if (rd_rising && PI_A == REG_STATUS) begin
-      data_out <= {ipl, 8'hbd, status[4], external_reset_seen, write_error, failed, error_pending};
+      data_out <= {ipl, ((probe_pd || stream_pin) ? 8'hbf : probe09 ? 8'hbe : 8'hbd), status[4], external_reset_seen, write_error, failed, error_pending};
     end
   end
 
@@ -121,6 +126,8 @@ module pistorm(
   reg op_uds_n = 1'b1;
   reg op_lds_n = 1'b1;
 
+  reg a0;
+  wire pd_read;
   always @(*) begin
     LTCH_D_WR_U <= PI_A == REG_DATA && PI_WR;
     LTCH_D_WR_L <= PI_A == REG_DATA && PI_WR;
@@ -131,10 +138,9 @@ module pistorm(
     LTCH_A_16 <= PI_A == REG_ADDR_HI && PI_WR;
     LTCH_A_24 <= PI_A == REG_ADDR_HI && PI_WR;
 
-    LTCH_D_RD_OE_n <= !(PI_A == REG_DATA && PI_RD && !failed);
+    LTCH_D_RD_OE_n <= !((PI_A == REG_DATA || pd_read) && PI_RD && !failed);
   end
 
-  reg a0;
 
   always @(posedge c200m) begin
     // The SE socket supplies C8M directly; do not select the C1/C3 path.
@@ -143,6 +149,35 @@ module pistorm(
 
   wire c7m_rising = !c7m_sync[2] && c7m_sync[1];
   wire c7m_falling = c7m_sync[2] && !c7m_sync[1];
+
+  // SE-10. A tagged HI follows exact LO. No address increment.
+  // Read using port 1 for next, port 0 for final. Writes use port 0.
+  // Terminate a write burst via REG_STATUS *before* other Pi writes.
+  reg stream_pin=0;
+  always @(posedge c200m) begin
+    if(reset_out || (wr_rising && (PI_A==REG_STATUS || PI_A==REG_ADDR_LO))) stream_pin<=0;
+    else if(pd_in || pd_out) stream_pin<=1;
+  end
+  reg low_in=0, low_out=0, pd_in=0, pd_out=0, pop=0;
+  wire ready_pd = !PI_TXN_IN_PROGRESS && !resetting && !reset_out &&
+                  !failed && !error_pending && !write_error && !external_reset_seen;
+  assign pd_read = pd_in && PI_A==REG_ADDR_LO;
+  wire advance_rd = pop && rd_sync[1] && !rd_sync[0] && ready_pd && pd_in;
+  wire advance_wr = wr_rising && PI_A==REG_DATA && pd_out && ready_pd;
+  always @(posedge c200m) begin
+    if(resetting || reset_out || failed || error_pending || write_error || external_reset_seen) begin
+      low_in<=0;low_out<=0;pd_in<=0;pd_out<=0;pop<=0;
+    end else begin
+      if(rd_rising) pop <= pd_read && ready_pd;
+      if(rd_sync[1] && !rd_sync[0]) pop<=0;
+      if(wr_rising) begin
+        low_in <= PI_A==REG_ADDR_LO && ready_pd && PI_D==16'hf260;
+        low_out<= PI_A==REG_ADDR_LO && ready_pd && PI_D==16'hf201;
+        pd_in<=PI_A==REG_ADDR_HI && PI_TXN_IN_PROGRESS && low_in && PI_D==16'hb35f;
+        pd_out<=advance_wr || (PI_A==REG_ADDR_HI && PI_TXN_IN_PROGRESS && low_out && PI_D==16'hb15f);
+      end
+    end
+  end
 
   reg [2:0] ipl = 3'd0;
   reg [2:0] ipl_1;
@@ -157,7 +192,14 @@ module pistorm(
     if (ipl_2 == ipl_1)
       ipl <= ipl_2;
 
-    PI_IPL_ZERO <= ipl == 3'd0;
+    // GPIO1 belongs to the single Pi bus owner. During an explicitly
+    // tagged burst it is a persistent completion toggle. First byte = 1.
+    // Hold through faults, never signal completion on a failed beat.
+    // A status write returns this pin to its original IPL function.
+    if ((pd_in || pd_out) && !stream_pin) PI_IPL_ZERO <= 0;
+    else if (stream_pin) begin
+      if (release_bus && !failed && !resetting) PI_IPL_ZERO <= ~PI_IPL_ZERO;
+    end else PI_IPL_ZERO <= ipl == 3'd0;
   end
 
   reg [1:0] reset_sync = 2'b00;
@@ -191,7 +233,20 @@ module pistorm(
       M68K_E <= 1'b1;
   end
 
-  reg [2:0] state = 3'd0;
+  // Registered look-ahead. Update on the same falling enable as E.
+  reg via_slot = 0, via_finish = 0;
+  always @(posedge c200m) if (c7m_falling) begin
+    via_slot <= e_counter == 4'd1;
+    via_finish <= !M68K_VMA_n && e_counter == 4'd7;
+  end
+
+  // Direct-socket experiment. E is generated here, not by a second CPU.
+  reg [6:0] phase = 7'b1;
+  reg holding = 0;
+  wire [2:0] state = holding ? 7 : phase[6] ? 6 : phase[5] ? 5 :
+                     phase[4] ? 4 : phase[3] ? 3 : phase[2] ? 2 :
+                     phase[1] ? 1 : 0; // simulation probes only
+
   reg armed = 1'b0;
   // Bench-only: decide once when accepting the high address. Never
   // extend the socket transaction or move the write/E strobes.
@@ -225,8 +280,25 @@ module pistorm(
 
   always @(posedge c200m) begin
 
+    if (resetting || reset_out || failed || error_pending || write_error) begin
+      page09 <= 0;
+      pending09 <= 0;
+    end else if (wr_rising) begin
+      pending09 <= PI_A == REG_ADDR_LO && page09 && !PI_TXN_IN_PROGRESS &&
+                   !PI_D[0] && PI_D[14:0] >= 15'h2700 && PI_D[14:0] < 15'h7c80;
+      if (PI_A == REG_ADDR_HI)
+        page09 <= PI_TXN_IN_PROGRESS && !a0 && (PI_D == 16'ha43f || PI_D == 16'ha47f);
+      if (PI_A == REG_STATUS) page09 <= 0;
+    end
     if (wr_rising) begin
       case (PI_A)
+        REG_DATA: if (pending09 && PI_TXN_IN_PROGRESS && !resetting) begin
+          op_req <= 1;
+          late_rom <= 0;
+          op_rw <= 0;
+          op_uds_n <= 0;
+          op_lds_n <= 0;
+        end
         REG_ADDR_LO: if (!resetting) begin
           a0 <= PI_D[0];
           PI_TXN_IN_PROGRESS <= 1'b1;
@@ -239,117 +311,94 @@ module pistorm(
           op_lds_n <= PI_D[8] ? !a0 : 1'b0;
         end
         REG_STATUS: begin
+          probe09 <= PI_D == 16'h5502;
+          probe_pd <= PI_D == 16'h6702;
           status <= PI_D;
         end
       endcase
     end
 
-    close_pipe <= {close_pipe[1:0], state == 3'd5 && c7m_rising && late_rom};
+    close_pipe <= {close_pipe[1:0], phase[5] && c7m_rising && late_rom};
     if (close_pipe[2]) begin
       LTCH_D_RD_U <= 1'b0;
       LTCH_D_RD_L <= 1'b0;
     end
-    case (state)
-      3'd0: begin // S0
-        state <= 3'd1;
-      end
-
-      3'd1: begin // S1
-        // Enable the address a half socket clock before the strobes.
-        if (resetting && !armed) begin
-          // A reset can split the two host address writes. Discard the
-          // incomplete request instead of replaying it after release.
-          armed <= 1'b0;
-          op_req <= 1'b0;
-          LTCH_A_OE_n <= 1'b1;
-          M68K_RW <= 1'b1;
-          PI_TXN_IN_PROGRESS <= 1'b0;
-        end else if (op_req && c7m_falling) begin
-          // Consume before the strobes so a short reset cannot replay a write.
-          op_req <= 1'b0;
-          LTCH_A_OE_n <= 1'b0;
-          armed <= 1'b1;
-          M68K_RW <= op_rw;
-        end
-        if (armed && c7m_rising) begin
-          if (!resetting && !failed) begin
-            LTCH_D_WR_OE_n <= op_rw;
-            M68K_UDS_n <= op_rw ? op_uds_n : 1'b1;
-            M68K_LDS_n <= op_rw ? op_lds_n : 1'b1;
-          end
-          state <= 3'd2;
-        end
-      end
-      3'd2: begin // S2
-        if (c7m_falling) begin
-          if (!resetting && !failed) begin
-            M68K_UDS_n <= op_uds_n;
-            M68K_LDS_n <= op_lds_n;
-          end
-          state <= 3'd3;
-        end
-      end
-
-      3'd3: begin // S3
-        if(c7m_rising) begin
-          if (failed || !berr_sync[1]) begin
-            state <= 3'd6;
-          end else if (!M68K_DTACK_n || (!M68K_VMA_n && e_counter == 4'd8)) begin
-            state <= 3'd4;
-
-          end
-          else begin
-            if (!M68K_VPA_n && e_counter == 4'd2) begin
-              M68K_VMA_n <= 1'b0;
-            end
-          end
-        end
-      end
-      3'd4: begin // S4
-
-        LTCH_D_RD_U <= op_rw;
-        LTCH_D_RD_L <= op_rw;
-        if (c7m_falling) begin
-          state <= 3'd5;
-        end
-      end
-
-      3'd5: begin // S5
-        // BBU may acknowledge before CAS. Keep the latch open through S5,
-        // then capture while E and the memory strobes are still active.
-        if (c7m_rising) begin
-          if (!late_rom) begin
-            LTCH_D_RD_U <= 1'b0;
-            LTCH_D_RD_L <= 1'b0;
-          end
-          state <= 3'd6;
-        end
-      end
-       
-      3'd6: begin // S6
-        if (c7m_falling) begin
-          armed <= 1'b0;
-          state <= 3'd7;
-        end
-      end
-       
-      3'd7: begin // S7
-        M68K_UDS_n <= 1'b1;
-        M68K_LDS_n <= 1'b1;
-        // Hold the previous address and write data through S7. GPIO can
-        // overwrite either transparent latch as soon as BUSY drops.
-        if (c7m_rising) begin
-          // The VIA samples a write at E falling. Keep select valid with
-          // the address and write data until the following socket edge.
-          M68K_VMA_n <= 1'b1;
-          LTCH_D_WR_OE_n <= 1'b1;
-          LTCH_A_OE_n <= 1'b1;
-          M68K_RW <= 1'b1;
-          PI_TXN_IN_PROGRESS <= 1'b0;
-          state <= 3'd0;
-        end
-      end
-    endcase
+    if (phase[4]) begin
+      LTCH_D_RD_U <= op_rw;
+      LTCH_D_RD_L <= op_rw;
+    end
+    if (phase[5] && c7m_rising && !late_rom) begin
+      LTCH_D_RD_U <= 0;
+      LTCH_D_RD_L <= 0;
+    end
+    if(advance_rd || advance_wr) begin
+      PI_TXN_IN_PROGRESS <= 1;
+      op_req <= 1;
+    end
+    if (cancel || launch) op_req <= 0;
+    if (cancel || release_bus) PI_TXN_IN_PROGRESS <= 0;
   end
 
+  // Main cycle. Preserve SE-07 response sampling and fault priority.
+  wire cancel = phase[1] && resetting && !armed;
+  wire launch = phase[1] && op_req && c7m_falling && !cancel;
+  wire start = phase[1] && armed && c7m_rising;
+  wire lanes = phase[2] && c7m_falling;
+  wire check_ack = phase[3] && c7m_rising;
+  wire ack_ready = !M68K_DTACK_n || via_finish;
+  wire fault = failed || !berr_sync[1];
+  wire finish = phase[6] && c7m_falling;
+  wire release_bus = holding && c7m_rising;
+  always @(posedge c200m) begin
+    // Local one-hot equations, avoiding a priority mux over all transitions.
+    phase[0] <= release_bus;
+    phase[1] <= phase[0] || (phase[1] && !(armed && c7m_rising));
+    phase[2] <= start || (phase[2] && !c7m_falling);
+    phase[3] <= lanes || (phase[3] && !(c7m_rising && (fault || ack_ready)));
+    phase[4] <= (check_ack && !fault && ack_ready) || (phase[4] && !c7m_falling);
+    phase[5] <= (phase[4] && c7m_falling) || (phase[5] && !c7m_rising);
+    phase[6] <= (phase[5] && c7m_rising) || (check_ack && fault) ||
+                (phase[6] && !c7m_falling);
+  end
+
+  // VIA selection is state. Start only at count 2. The registered
+  // via_finish flags a selected device at count 8. Hold VMA to S7 exit.
+  always @(posedge c200m) begin
+    if (check_ack && !fault && M68K_DTACK_n && !M68K_VPA_n && via_slot)
+      M68K_VMA_n <= 0;
+    if (release_bus) M68K_VMA_n <= 1;
+  end
+
+  // Hold to the next socket rise, preserving the original S7 width.
+  always @(posedge c200m) begin
+    if (finish) holding <= 1;
+    if (release_bus) holding <= 0;
+  end
+
+  // Independent output enables. An external reset must not replay a write.
+  always @(posedge c200m) begin
+    if (cancel || release_bus) begin
+      LTCH_A_OE_n <= 1;
+      M68K_RW <= 1;
+    end else if (launch) begin
+      LTCH_A_OE_n <= 0;
+      M68K_RW <= op_rw;
+    end
+    if (launch) armed <= 1;
+    if (finish || cancel) armed <= 0;
+    if (start && !resetting && !failed) begin
+      LTCH_D_WR_OE_n <= op_rw;
+      M68K_UDS_n <= op_rw ? op_uds_n : 1'b1;
+      M68K_LDS_n <= op_rw ? op_lds_n : 1'b1;
+    end
+    if (lanes && !resetting && !failed) begin
+      M68K_UDS_n <= op_uds_n;
+      M68K_LDS_n <= op_lds_n;
+    end
+    if (holding) begin
+      M68K_UDS_n <= 1;
+      M68K_LDS_n <= 1;
+    end
+    if (release_bus) LTCH_D_WR_OE_n <= 1;
+  end
 endmodule

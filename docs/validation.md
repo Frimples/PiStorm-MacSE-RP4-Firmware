@@ -1,4 +1,4 @@
-# Building and evaluating SE-07
+# Building and evaluating SE-10
 
 [Overview](../README.md) | [Host protocol](protocol.md) | [Programming](install.md)
 
@@ -19,7 +19,7 @@ For a clean rebuild, install Quartus Prime Lite 25.1 with MAX II support. Put `q
 make rebuild QUARTUS_BIN=/path/to/quartus/bin
 ```
 
-The recipe uses a fresh directory under `build/`, fits the EPM240T100C5 with seed 4 and compares every non-comment line of the generated SVF against the release. A different design or tool version can produce a different fit and fail that comparison. Preserve the checked-in image for comparison. The release build used 25.1std.0 Build 1129 Lite Edition. Rebuilding it for publication changed only the device timestamp comment.
+The recipe uses a fresh directory under `build/`, fits the EPM240T100C5 with seed 2 and compares every non-comment line of the generated SVF against the release. A different design or tool version can produce a different fit and fail that comparison. Preserve the checked-in image for comparison. The release build used 25.1std.0 Build 1129 Lite Edition. The release check compares all programming commands and ignores SVF comment lines.
 
 **Use the Makefile for synthesis.** The inherited [SDC file](../rtl/pistorm.sdc) is a template with a 5 ns clock and legacy project metadata. [clock_plan.py](../clock_plan.py) generates 7.716 ns constraints and adds 0.100 ns setup uncertainty. Placement uses 40% duty. [corners.tcl](../corners.tcl) checks the same placement at 40%, 50% and 60%. [io.tcl](../io.tcl) extracts pin delays. The SVF programmer's 100 kHz JTAG setting is separate from PI_CLK.
 
@@ -31,6 +31,7 @@ The external BBU model is a simulation input only. The CPLD contains just [pisto
 mkdir -p model
 # Place BBU.v in model/ before continuing
 make model-check
+make stream
 make -j3 extended
 make timeout DUTY=40
 make timeout DUTY=60
@@ -39,41 +40,20 @@ make -j3 firmware
 
 `firmware` repeats the extended suite, rebuilds and checks fitted delays. The long timeout runs are separate. Neither target programs a device. The [fixture](../bbu_tb.v) uses a simplified RAM model and synthetic data. It does not include Apple ROM contents. The [window test](../window_tb.v) deliberately changes a synthetic bit between capture points, demonstrating that A and B can discriminate a late transition.
 
-## Results for this image
+## SE-10 validation
+
+The published image targets EPM240T100C5, uses 154 of 240 logic elements and 59 of 80 pins, and was rebuilt at 129.6 MHz with seed 2. The rebuilt SVF matched the programming commands in the tested image. The SE-07 image and helper are unchanged.
 
 | Check | Result |
 |---|---|
-| Self-contained tests | 70 socket cases and 3 clock tests passed |
-| BBU matrix | 192 baseline, 24 ideal, 12 burst, 12 reset, 72 stress, 24 jitter, 96 guard, 12 random and 12 peripheral cases passed |
-| Capture window | Synthetic late bit resolved to 1 in A and 0 in B |
-| Full BBU timeout | Archived runs at 40% and 60% duty reached /BERR and recovered RAM access |
-| Quartus fit | 120 of 240 logic elements and 59 of 80 pins |
-| Slow corner | Worst setup +0.205 ns and hold +1.383 ns |
-| Fast corner | Worst setup +5.121 ns and hold +0.306 ns |
-| Fitted delay simulation | 96 of 96 passed, minimum modeled /AS margin 2.491 ns |
+| Slow model at 40%, 50% and 60% duty | Setup +0.361 ns, hold +1.375 ns |
+| Fast model at the same duties | Setup +5.071 ns, hold +0.300 ns |
+| Fitted socket and BBU timing | 96 passed, 0 failed |
+| Fitted U3 checks | 48 passed |
+| Stream regression | Passed at all three starting phases, including delayed DRQ, final-byte handling, reset, bus error and recovery |
 
-The fitted matrix applies clock-to-output delays for eleven signals to three duty cycles, eight phases and four memory configurations. The 30 ns lag and jitter are model inputs. Internal timing slack covers constrained paths. The SDC excludes asynchronous paths and many external pins. These figures cannot establish electrical margin on an individual logic board. The fixture does not perform full post-route SDF simulation.
+Run `make rebuild QUALIFY=1` with the BBU model and Quartus installed for the fitted U3 and timing tests. The timing numbers describe the fitted CPLD and modeled delays. They do not include every board, cable, drive or host scheduling variation.
 
-## Physical SE observations
+## Source history
 
-The following results are from separate development runs on a single SE with a Classic PiStorm and Pi 4. Each used its own host-side test. Do not combine them into a single error rate.
-
-| Test | Observation | Interpretation |
-|---|---|---|
-| Small RAM region | 38 phases over 32 bytes, 608 writes and 609 reads including preflight. No mismatch. | Demonstrates repeated access in that region. |
-| Sparse RAM addresses | 21 word locations over A1-A20, 798 writes and 799 reads. No mismatch. | A21 was not toggled. This leaves most of RAM untested. |
-| ROM A/B | 1,024 pairs across eight offsets. A had 288 mismatches and B had 286. In 281 pairs both disagreed with the reference. | Seven A-only and five B-only mismatches give no convincing advantage to B. |
-| GPIO9 bias diagnostic | Two runs each completed 2,048 captures and 6,144 samples without mismatch. | Both idle timing and pull programming changed. The cause of the earlier failures is unresolved. |
-| Integrated host | Finder ran and Doom played on the paired Pi 4 software. | End-to-end observations depend on the host software and peripherals. |
-
-Each ROM pair involved two separate reads at the same address, with capture order balanced. Three samples were taken per capture. A mismatch means at least one sample differed from the reference. Two heavily represented offsets (`0x1A` and `0x1C`) used documented words rather than an independent dump of that board's ROM. The experiment compares **two SE-07 settings**, both on the same fit. It cannot quantify improvement over the upstream firmware.
-
-## Trace the source
-
-The [unified diff](stock-to-se07.diff) transforms the [pinned upstream RTL](https://github.com/captain-amygdala/pistorm/blob/88937a623bb71e849c596c86bece4649d815f8e8/rtl/pistorm.v) into this version. The upstream project file names an EPM570 by default. This build selects EPM240T100C5 while retaining the Rev B pin locations.
-
-| File | SHA-256 |
-|---|---|
-| Upstream Verilog | `8d698eb96361b0e16ff460c11e7b93548073891f531bbc5bbf1b9847c7a3285a` |
-| SE-07 Verilog | `b533e4a8316eb6276bbbaeabe2a2aa8a9f280ef5b0c8771f5a640aa426a7e6ef` |
-| Released SVF | [SHA256SUMS](../firmware/SHA256SUMS) |
+The [stock to SE-07 diff](stock-to-se07.diff) applies to the [pinned upstream source](https://github.com/captain-amygdala/pistorm/blob/88937a623bb71e849c596c86bece4649d815f8e8/rtl/pistorm.v). The [SE-07 to SE-10 diff](se07-to-se10.diff) continues from that baseline. The release RTL SHA-256 is `c2133871868269bc7662e075537a6a7789a02bd839acb4a73c3a10a05927bb7d`.
